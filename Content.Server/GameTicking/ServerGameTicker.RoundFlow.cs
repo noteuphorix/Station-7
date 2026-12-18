@@ -1,10 +1,11 @@
 using System.Linq;
 using System.Numerics;
+using Threading = System.Threading; // System.Threading.Timer overlaps with Robust.Shared.Timing.Timer
 using Content.Server.Announcements;
 using Content.Server.Discord;
-using Content.Server.GameTicking.Events;
 using Content.Server.Roles;
 using Content.Server.RoundEnd;
+using Content.Server.Voting.Managers;
 using Content.Shared.CCVar;
 using Content.Shared.Database;
 using Content.Shared.GameTicking;
@@ -14,6 +15,7 @@ using Content.Shared.Mind;
 using Content.Shared.Players;
 using Content.Shared.Preferences;
 using Content.Shared.Roles.Components;
+using Content.Shared.Voting;
 using JetBrains.Annotations;
 using Prometheus;
 using Robust.Shared.Asynchronous;
@@ -24,6 +26,7 @@ using Robust.Shared.Network;
 using Robust.Shared.Player;
 using Robust.Shared.Prototypes;
 using Robust.Shared.Random;
+using Robust.Shared.Timing;
 using Robust.Shared.Utility;
 
 namespace Content.Server.GameTicking;
@@ -34,6 +37,7 @@ public sealed partial class ServerGameTicker
     [Dependency] private RoleSystem _role = default!;
     [Dependency] private ITaskManager _taskManager = default!;
     [Dependency] private RoundEndSystem _roundEndSystem = default!;
+    [Dependency] private IVoteManager _voteManager = default!;
 
     private static readonly Counter RoundNumberMetric = Metrics.CreateCounter(
         "ss14_round_number",
@@ -52,6 +56,9 @@ public sealed partial class ServerGameTicker
 
     [ViewVariables]
     private bool _startingRound;
+
+    private bool _autoVoteWaiting;
+    private Threading.CancellationTokenSource? _voteTokenSource;
 
     private RoundEndMessageEvent.RoundEndPlayerInfo[]? _replayRoundPlayerInfo;
 
@@ -91,26 +98,9 @@ public sealed partial class ServerGameTicker
 
         var maps = new List<GameMapPrototype>();
 
-        // the map might have been force-set by something
-        // (i.e. votemap or forcemap)
-        var mainStationMap = _gameMapManager.GetSelectedMap();
-        if (mainStationMap == null)
-        {
-            // otherwise set the map using the config rules
-            _gameMapManager.SelectMapByConfigRules();
-            mainStationMap = _gameMapManager.GetSelectedMap();
-        }
+        var mainStationMap = _gameMapManager.EnsureMapAndQueue();
 
-        // Small chance the above could return no map.
-        // ideally SelectMapByConfigRules will always find a valid map
-        if (mainStationMap != null)
-        {
-            maps.Add(mainStationMap);
-        }
-        else
-        {
-            throw new Exception("invalid config; couldn't select a valid station map!");
-        }
+        maps.Add(mainStationMap);
 
         if (CurrentPreset?.MapPool != null &&
             ProtoMan.TryIndex(CurrentPreset.MapPool, out var pool) &&
@@ -384,6 +374,9 @@ public sealed partial class ServerGameTicker
         }
 
         DebugTools.AssertEqual(readyPlayers.Count, ReadyPlayerCount());
+
+        // If the round is started before the vote can start cancel the vote.
+        _voteTokenSource?.Cancel();
 
         // Just in case it hasn't been loaded previously we'll try loading it.
         LoadMaps();
@@ -666,6 +659,8 @@ public sealed partial class ServerGameTicker
             UpdateInfoText();
 
             ReqWindowAttentionAll();
+
+            ReadyNextRoundMapVote();
         }
     }
 
@@ -839,6 +834,36 @@ public sealed partial class ServerGameTicker
         {
             Log.Error($"Error while sending discord round start message:\n{e}");
         }
+    }
+
+    private void ReadyNextRoundMapVote()
+    {
+        if (_autoVoteWaiting ||
+            !Cfg.GetCVar(CCVars.GameLobbyAutoVote) ||
+            _voteManager.ActiveVotes.Any(x => x.Title == Loc.GetString("ui-vote-map-title"))) // There isn't really a better way to identify an already running map vote...
+            return;
+
+        // 5 second buffer for vote to be finished before map preloading begins
+        var preloadTime = RoundPreloadTime + TimeSpan.FromSeconds(5);
+        // Always ends up fairly close to the latest a map vote can be, ~1m50s to next round with default settings
+        var delay = LobbyDuration - (preloadTime + TimeSpan.FromSeconds(Cfg.GetCVar(CCVars.VoteTimerMap)));
+        if (delay < TimeSpan.Zero)
+        {
+            Log.Error("Attempted to create a vote with a negative delay.");
+            return;
+        }
+
+        _autoVoteWaiting = true;
+        _voteTokenSource = new Threading.CancellationTokenSource(); // Reset can't be reversed, just make a new one.
+
+        Timer.Spawn((int)delay.TotalMilliseconds, StartMapVote, _voteTokenSource.Token);
+    }
+
+    private void StartMapVote()
+    {
+        _autoVoteWaiting = false;
+        _voteTokenSource = null;
+        _voteManager.CreateStandardVote(null, StandardVoteType.Map);
     }
 }
 
